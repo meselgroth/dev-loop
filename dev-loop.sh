@@ -9,17 +9,46 @@
 # - The loop stops early only when the agent outputs: <promise>COMPLETE</promise>
 #
 # Usage:
-#   ./ralph-loop.sh <iterations> [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh [iterations] [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh -new [iterations] [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh -new "starter prompt text" [iterations] [sleep_seconds] [timeout_seconds]
+#
+# `-new` modes (must be the first argument):
+#   -new                  Backup existing ${MEMORY_DIR}/spec.md to <dev-loop-dir>/spec-bkup/<branch>-spec.md
+#                         (suffix-incrementing on collision), wipe ${MEMORY_DIR}/*.* and ./status.txt,
+#                         then seed ${MEMORY_DIR}/spec.md from <dev-loop-dir>/working-spec.md.
+#   -new "prompt"         Same as above, but seed by inserting "prompt" on the line after the
+#                         "## Initial prompt (expand into below template):" heading of
+#                         <dev-loop-dir>/template-spec.md.
 #
 # Examples:
-#   ./ralph-loop.sh 10
-#   ./ralph-loop.sh 30 3 1200
+#   ./dev-loop.sh 10
+#   ./dev-loop.sh 30 3 1200
+#   ./dev-loop.sh -new
+#   ./dev-loop.sh -new "Add foo to bar"
+#   ./dev-loop.sh -new "Add foo to bar" 30 3 1200
 #
 # Notes:
-# - Memory file lives under $MEMORY_DIR (default: .ralph/)
+# - Memory file lives under $MEMORY_DIR (default: .amp-dev-loop/)
 # - Memory dir is added to .git/info/exclude (local ignore) to prevent accidental commits.
+# - When `spec.md` is missing (without `-new`), it is seeded from <dev-loop-dir>/template-spec.md.
 
 set -euo pipefail
+
+DEV_LOOP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- Parse `-new` (first arg only) -------------------------------------------
+NEW_SESSION=0
+NEW_PROMPT=""
+if [[ "${1:-}" == "-new" ]]; then
+  NEW_SESSION=1
+  shift
+  # Treat the next arg as the starter prompt iff it's non-empty and not numeric.
+  if [[ $# -gt 0 && -n "${1:-}" && ! "${1}" =~ ^[0-9]+$ ]]; then
+    NEW_PROMPT="$1"
+    shift
+  fi
+fi
 
 ITERATIONS="${1:-50}"
 SLEEP_INTERVAL="${2:-10}"
@@ -36,11 +65,78 @@ if ! command -v "$AMP_BIN" >/dev/null 2>&1; then
   exit 127
 fi
 
-mkdir -p "$MEMORY_DIR"
-
 SPEC_FILE="${MEMORY_DIR}/spec.md"
 LOG_FILE="${MEMORY_DIR}/loop.log"
+STATUS_FILE="${PWD}/status.txt"
+TEMPLATE_SPEC="${DEV_LOOP_DIR}/template-spec.md"
+WORKING_SPEC="${DEV_LOOP_DIR}/working-spec.md"
+BACKUP_DIR="${DEV_LOOP_DIR}/spec-bkup"
 
+# --- `-new` helpers ----------------------------------------------------------
+backup_existing_spec() {
+  [[ -f "$SPEC_FILE" ]] || return 0
+  mkdir -p "$BACKUP_DIR"
+  local branch
+  branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" || branch=""
+  if [[ -z "$branch" || "$branch" == "HEAD" ]]; then
+    branch="nogit"
+  fi
+  branch="${branch//\//-}"
+  local target="${BACKUP_DIR}/${branch}-spec.md"
+  if [[ -e "$target" ]]; then
+    local n=2
+    while [[ -e "${BACKUP_DIR}/${branch}-spec-${n}.md" ]]; do
+      n=$((n + 1))
+    done
+    target="${BACKUP_DIR}/${branch}-spec-${n}.md"
+  fi
+  cp "$SPEC_FILE" "$target"
+  echo "Backed up prior spec to: $target"
+}
+
+wipe_memory() {
+  # Glob may not match; suppress and ignore.
+  rm -f "${MEMORY_DIR}"/*.* 2>/dev/null || true
+  rm -f "$STATUS_FILE" 2>/dev/null || true
+}
+
+seed_spec_from_working() {
+  if [[ ! -f "$WORKING_SPEC" ]]; then
+    echo "ERROR: working-spec not found at $WORKING_SPEC" >&2
+    exit 1
+  fi
+  cp "$WORKING_SPEC" "$SPEC_FILE"
+}
+
+seed_spec_with_prompt() {
+  local prompt="$1"
+  if [[ ! -f "$TEMPLATE_SPEC" ]]; then
+    echo "ERROR: template-spec not found at $TEMPLATE_SPEC" >&2
+    exit 1
+  fi
+  awk -v p="$prompt" '
+    { print }
+    !done && /^## Initial prompt \(expand into below template\):/ {
+      getline next_line
+      print p
+      print next_line
+      done = 1
+    }
+  ' "$TEMPLATE_SPEC" > "$SPEC_FILE"
+}
+
+if [[ "$NEW_SESSION" -eq 1 ]]; then
+  backup_existing_spec
+  mkdir -p "$MEMORY_DIR"
+  wipe_memory
+  if [[ -n "$NEW_PROMPT" ]]; then
+    seed_spec_with_prompt "$NEW_PROMPT"
+  else
+    seed_spec_from_working
+  fi
+fi
+
+mkdir -p "$MEMORY_DIR"
 touch "$LOG_FILE"
 
 # Local-only ignore (prevents accidental commits; does not modify shared .gitignore).
@@ -54,86 +150,11 @@ fi
 
 # Initialize spec.md if missing (living memory + research + progress tracker).
 if [[ ! -f "$SPEC_FILE" ]]; then
-  cat > "$SPEC_FILE" <<'SPEC'
-# spec.md — Ralph Loop Memory (LIVING)
-
-> DO NOT COMMIT THIS FILE.
-> This is the agent’s memory between loop iterations.
-> Keep it concise, current, and “restart-friendly”.
-> Planning/building/testing are cyclical: you will learn things and loop back.
-
-## 0) Goal
-- **Primary goal:** <what should change?>
-- **Why:** <why now?>
-- **User impact / externally observable behavior:** <what changes for users/clients?>
-
-## 1) Scope
-### In-scope
-- <bullet>
-
-### Out-of-scope / Non-goals
-- <bullet>
-
-### Constraints / Guardrails
-- <language/runtime constraints, compatibility, performance, security, repo conventions>
-- <anything that is explicitly “must not do”>
-
-## 2) Definition of Done (acceptance criteria)
-- [ ] <concrete, testable outcome>
-- [ ] <concrete, testable outcome>
-- [ ] Relevant verification signals are green (build/test/lint/format/CI as applicable)
-- [ ] No unintended behavior changes outside scope
-
-## 3) Problem-space research (living)
-> Primary purpose: understand the problem and the right solution.
-> Capture what you learn from docs, existing code, prior art, and real constraints.
-### What I know (facts)
-- <facts + evidence>
-
-### Unknowns / risks / edge cases
-- <bullets>
-
-### Existing behavior (baseline)
-- <what happens today + how you verified>
-
-### Comparable patterns / prior art (only if relevant)
-- <file paths / modules / examples>
-
-## 4) Repo guidance & operational notes (discovered)
-- <key rules from AGENTS.md / CONTRIBUTING / README>
-- <how to run build/test/lint; how to run locally; how to avoid footguns>
-
-## 5) Current state
-- **Branch / workspace context:** <branch, key flags, environment notes>
-- **What exists today (facts):** <short>
-- **What’s broken/missing (facts):** <short>
-- **Key locations likely involved:** <paths/packages/components>
-
-## 6) Plan / Backlog (agent-owned; re-orderable; keep items small)
-> Small steps. Prefer risky/integration/unknowns first.
-- [ ] (H/M/L risk) <task> — <verifiable outcome>
-- [ ] (H/M/L risk) <task> — <verifiable outcome>
-
-## 7) Open questions / Needs-human
-- [ ] <question> — <why it matters> — <options / recommendation>
-
-## 8) Decisions (ADR-lite; concise)
-- YYYY-MM-DD: <decision> — <why> — <alternatives considered>
-
-## 9) Verification & feedback loops discovered (commands + purpose)
-> Populate with the project’s real build/test/lint commands as you discover them.
-- <cmd> — <why>
-- <cmd> — <why>
-
-## 10) Iteration log (append-only; newest first)
-### Iteration N — YYYY-MM-DD HH:MM
-- Focus:
-- What I learned / evidence:
-- Changes made:
-- Commands run + results:
-- Files touched:
-- Next:
-SPEC
+  if [[ ! -f "$TEMPLATE_SPEC" ]]; then
+    echo "ERROR: template-spec not found at $TEMPLATE_SPEC" >&2
+    exit 1
+  fi
+  cp "$TEMPLATE_SPEC" "$SPEC_FILE"
 fi
 
 log() {
