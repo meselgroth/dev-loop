@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ralph-loop.sh
-# Self-contained Ralph-style autonomous development loop harness for the `amp` CLI.
+# Self-contained Ralph-style autonomous development loop harness for a pluggable agent CLI.
 #
 # What this is:
 # - Runs the SAME agent prompt in a loop.
@@ -9,11 +9,15 @@
 # - The loop stops early only when the agent outputs: <promise>COMPLETE</promise>
 #
 # Usage:
-#   ./dev-loop.sh [iterations] [sleep_seconds] [timeout_seconds]
-#   ./dev-loop.sh -new [iterations] [sleep_seconds] [timeout_seconds]
-#   ./dev-loop.sh -new "starter prompt text" [iterations] [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh [-a <agent>] [iterations] [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh [-a <agent>] -new [iterations] [sleep_seconds] [timeout_seconds]
+#   ./dev-loop.sh [-a <agent>] -new "starter prompt text" [iterations] [sleep_seconds] [timeout_seconds]
 #
-# `-new` modes (must be the first argument):
+# `-a <agent>` (optional; default: amp). Valid values: amp | claude | codex.
+#   Loads the matching backend file from the dev-loop dir (amp.sh, claude-code.sh, codex.sh).
+#   `-a` and `-new` may appear in either order, but both must precede positional args.
+#
+# `-new` modes:
 #   -new                  Backup existing ${MEMORY_DIR}/spec.md to <dev-loop-dir>/spec-bkup/<branch>-spec.md
 #                         (suffix-incrementing on collision), wipe ${MEMORY_DIR}/*.* and ./status.txt,
 #                         then seed ${MEMORY_DIR}/spec.md from <dev-loop-dir>/working-spec.md.
@@ -26,7 +30,8 @@
 #   ./dev-loop.sh 30 3 1200
 #   ./dev-loop.sh -new
 #   ./dev-loop.sh -new "Add foo to bar"
-#   ./dev-loop.sh -new "Add foo to bar" 30 3 1200
+#   ./dev-loop.sh -a claude -new "Add foo to bar" 30 3 1200
+#   ./dev-loop.sh -a codex 10
 #
 # Notes:
 # - Memory file lives under $MEMORY_DIR (default: .amp-dev-loop/)
@@ -37,31 +42,64 @@ set -euo pipefail
 
 DEV_LOOP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# --- Parse `-new` (first arg only) -------------------------------------------
+# --- Parse `-a <agent>` and `-new` (in either order, before positional args) -
+AGENT="amp"
 NEW_SESSION=0
 NEW_PROMPT=""
-if [[ "${1:-}" == "-new" ]]; then
-  NEW_SESSION=1
-  shift
-  # Treat the next arg as the starter prompt iff it's non-empty and not numeric.
-  if [[ $# -gt 0 && -n "${1:-}" && ! "${1}" =~ ^[0-9]+$ ]]; then
-    NEW_PROMPT="$1"
-    shift
-  fi
+while [[ $# -gt 0 ]]; do
+  case "${1:-}" in
+    -a)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "ERROR: -a requires an agent name (amp|claude|codex)" >&2
+        exit 2
+      fi
+      AGENT="$2"
+      shift 2
+      ;;
+    -new)
+      NEW_SESSION=1
+      shift
+      # Treat the next arg as the starter prompt iff it's non-empty, not numeric, and not another flag.
+      if [[ $# -gt 0 && -n "${1:-}" && ! "${1}" =~ ^[0-9]+$ && "${1}" != -* ]]; then
+        NEW_PROMPT="$1"
+        shift
+      fi
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+# --- Resolve and load the agent backend --------------------------------------
+case "$AGENT" in
+  amp)    AGENT_FILE="${DEV_LOOP_DIR}/amp.sh" ;;
+  claude) AGENT_FILE="${DEV_LOOP_DIR}/claude-code.sh" ;;
+  codex)  AGENT_FILE="${DEV_LOOP_DIR}/codex.sh" ;;
+  *)
+    echo "ERROR: unknown agent '$AGENT'. Valid: amp | claude | codex" >&2
+    exit 2
+    ;;
+esac
+if [[ ! -f "$AGENT_FILE" ]]; then
+  echo "ERROR: agent backend not found at $AGENT_FILE" >&2
+  exit 1
 fi
+# shellcheck disable=SC1090
+source "$AGENT_FILE"
 
 ITERATIONS="${1:-50}"
 SLEEP_INTERVAL="${2:-10}"
 TIMEOUT_SECONDS="${3:-1500}"
 
-AMP_BIN="${AMP_BIN:-amp}"
 MEMORY_DIR="${MEMORY_DIR:-.amp-dev-loop}"
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 #cd "$REPO_ROOT"
 
-if ! command -v "$AMP_BIN" >/dev/null 2>&1; then
-  echo "ERROR: 'amp' CLI not found. Install it or set AMP_BIN=/path/to/amp" >&2
+if ! command -v "$AGENT_BIN" >/dev/null 2>&1; then
+  echo "ERROR: agent CLI '$AGENT_BIN' (for -a $AGENT) not found on PATH." >&2
+  echo "       Install it or override the binary in ${AGENT_FILE}." >&2
   exit 127
 fi
 
@@ -163,11 +201,11 @@ log() {
   echo "$msg" | tee -a "$LOG_FILE"
 }
 
-cleanup_amp() {
-  # Best-effort cleanup of orphan amp processes.
-  pkill -9 -f "amp -x" 2>/dev/null || true
+cleanup_agent() {
+  # Best-effort cleanup of orphan agent processes.
+  pkill -9 -f "$AGENT_CLEANUP_PATTERN" 2>/dev/null || true
 }
-trap cleanup_amp EXIT
+trap cleanup_agent EXIT
 
 if [[ ! -f "$SYSTEM_PROMPT_FILE" ]]; then
   echo "ERROR: system-prompt not found at $SYSTEM_PROMPT_FILE" >&2
@@ -176,11 +214,12 @@ fi
 # Only ${SPEC_FILE} is substituted; use `|` delimiter so `/` in the path is safe.
 AMP_PROMPT="$(sed "s|\${SPEC_FILE}|${SPEC_FILE}|g" "$SYSTEM_PROMPT_FILE")"
 
-log "Starting ralph-loop (iterations=${ITERATIONS}, sleep=${SLEEP_INTERVAL}s, timeout=${TIMEOUT_SECONDS}s)"
+log "Starting ralph-loop (agent=${AGENT}, iterations=${ITERATIONS}, sleep=${SLEEP_INTERVAL}s, timeout=${TIMEOUT_SECONDS}s)"
 log "Repo root: ${REPO_ROOT}"
 log "Memory dir: ${MEMORY_DIR}"
 log "Spec: ${SPEC_FILE}"
 log "Log: ${LOG_FILE}"
+log "Agent backend: ${AGENT_FILE}"
 
 iteration=0
 while [[ "$iteration" -lt "$ITERATIONS" ]]; do
@@ -190,14 +229,14 @@ while [[ "$iteration" -lt "$ITERATIONS" ]]; do
   ITER_OUT="${MEMORY_DIR}/iteration-${iteration}.out"
   : > "$ITER_OUT"
 
-  # Run amp with a portable timeout (perl alarm). Do not hard-fail the loop on amp errors/timeouts.
+  # Run the agent with a portable timeout (perl alarm). Do not hard-fail the loop on agent errors/timeouts.
   set +e
-  perl -e 'alarm shift; exec @ARGV' "$TIMEOUT_SECONDS" "$AMP_BIN" -x "$AMP_PROMPT" 2>&1 | tee -a "$LOG_FILE" "$ITER_OUT"
-  amp_rc=${PIPESTATUS[0]}
+  perl -e 'alarm shift; exec @ARGV' "$TIMEOUT_SECONDS" "${AGENT_ARGV_PREFIX[@]}" "$AMP_PROMPT" 2>&1 | tee -a "$LOG_FILE" "$ITER_OUT"
+  agent_rc=${PIPESTATUS[0]}
   set -e
 
-  if [[ "$amp_rc" -ne 0 ]]; then
-    log "amp exited non-zero (rc=${amp_rc}); continuing loop"
+  if [[ "$agent_rc" -ne 0 ]]; then
+    log "agent (${AGENT}) exited non-zero (rc=${agent_rc}); continuing loop"
   fi
 
   if grep -q "<promise>COMPLETE</promise>" "$ITER_OUT"; then

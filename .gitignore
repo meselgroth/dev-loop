@@ -1,0 +1,9 @@
+.DS_Store
+.amp-dev-loop/
+/spec-bkup/
+/status.txt
+/Screenshot*.png
+/tmp.js
+.env
+.env.*
+!.env.example
